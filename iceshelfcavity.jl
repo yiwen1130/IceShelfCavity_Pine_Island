@@ -357,26 +357,37 @@ if params.melt_mode == "constant"
 
     @info "Melt mode = CONSTANT" melt_rate_m_per_year=params.melt_rate
 
-elseif params.melt_mode == "combined"
+elseif params.melt_mode in ("combined", "shear", "convective")
 
     sfac_cpu = map(1:params.Nx) do i
-    xc = (i - 0.5) * Δx_grid; δ = 0.5Δx_grid
-    dtopdx = (top_interp(xc + δ) - top_interp(xc - δ)) / (2δ)
-    sinθ = abs(dtopdx) / sqrt(1 + dtopdx^2)
-    params.melt_slope == 1 ? slope_factor(sinθ, params.slope_ref) : 1.0
-end
+        xc = (i - 0.5) * Δx_grid; δ = 0.5Δx_grid
+        dtopdx = (top_interp(xc + δ) - top_interp(xc - δ)) / (2δ)
+        sinθ = abs(dtopdx) / sqrt(1 + dtopdx^2)
+        params.melt_slope == 1 ? slope_factor(sinθ, params.slope_ref) : 1.0
+    end
+    
+    if params.melt_mode == "shear"
+        sfac_cpu = zeros(params.Nx)      # u★_conv = 0  ⇒  u★ = max(u★_shear, u★min)
+        @info "Melt mode = SHEAR ONLY (convective branch off)"
+    end
+
+    melt_Cd = params.melt_Cd              # default: normal shear drag
+    if params.melt_mode == "convective"
+        melt_Cd = 0.0                     # u★_shear = 0  ⇒  u★ = max(u★_conv, u★min)
+        @info "Melt mode = CONVECTIVE ONLY (shear branch off)"
+    end
+
     sfac_dev = on_architecture(arch, collect(Float64, sfac_cpu))
-    melt_params = (; Cd = params.melt_Cd, z1 = z₁, sfac = sfac_dev, dx = Δx_grid, Nx = params.Nx)
-    @info "Melt closure = max(shear[Cd], convective[Kerr·slope])" melt_Cd=params.melt_Cd z1=z₁ slope=(params.melt_slope==1) slope_factor_range=(minimum(sfac_cpu), maximum(sfac_cpu))
+    melt_params = (; Cd = melt_Cd, z1 = z₁, sfac = sfac_dev, dx = Δx_grid, Nx = params.Nx)
+    @info "Melt closure = max(shear[Cd], convective[Kerr·slope])" melt_Cd=melt_Cd z1=z₁ slope=(params.melt_slope==1) slope_factor_range=(minimum(sfac_cpu), maximum(sfac_cpu))
     T_melt = FluxBoundaryCondition(melt_heat_flux, field_dependencies=(:u, :v, :w, :T, :S), parameters=melt_params)
     S_melt = FluxBoundaryCondition(melt_salt_flux, field_dependencies=(:u, :v, :w, :T, :S), parameters=melt_params)
 
 else
 
-    error("Unknown melt mode: $(params.melt_mode). Use constant or combined.")
+    error("Unknown melt mode: $(params.melt_mode). Use constant, shear, convective or combined.")
 
 end
-
 
 T_bcs = FieldBoundaryConditions(immersed = ImmersedBoundaryCondition(top = T_melt),
                                 east = ValueBoundaryCondition(Tᵉ))

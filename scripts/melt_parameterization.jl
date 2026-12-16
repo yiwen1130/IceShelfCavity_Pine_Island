@@ -76,7 +76,7 @@ Returns `(ṁ, T_b, S_b, γᵀ, γˢ)` with ṁ>0 for melting.
 @inline function solve_melt(speed, T, S, z, Cd, z1, sfac)
     # resolution-independent shear friction velocity (log law); z₀ chosen so u★=√(Cd)·U at z_ref
     z₀ = z_ref * exp(-κᵛᵏ / sqrt(Cd))
-    u★_shear = κᵛᵏ * speed / log(max(z1, 1.001z₀) / z₀)
+    u★_shear = Cd > 0 ? κᵛᵏ * speed / log(max(z1, 1.001z₀) / z₀) : zero(speed)
 
     # convective (buoyancy-driven) equivalent friction velocity: γᵀ_conv = ρⁱLᶠc_B|ΔT|^{1/3}/(ρʷcᵖʷ),
     # times the basal-slope factor `sfac` (=1 on the reference slope; larger on steep faces).

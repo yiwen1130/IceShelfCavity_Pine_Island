@@ -59,6 +59,13 @@ parser.add_argument(
     help="Optional symmetric streamfunction color limit [m2/s]",
 )
 
+parser.add_argument(
+    "--avg-days",
+    type=float,
+    default=10.0,
+    help="Average T, S and the streamfunction over the last N model days (default: 10)",
+)
+
 args = parser.parse_args()
 
 
@@ -75,6 +82,28 @@ ds = xr.open_dataset(ncfile, decode_times=False)
 
 print(f"Reading: {ncfile}")
 print(f"Available variables: {list(ds.data_vars)}")
+
+# ---------------------------------------------------------------------
+# Averaging window: the last --avg-days model days of saved output
+# ---------------------------------------------------------------------
+
+_time_days_all = ds["time"].to_numpy().astype(float) / 86400.0
+avg_end_day = float(_time_days_all[-1])
+avg_indices = np.where(_time_days_all >= avg_end_day - args.avg_days - 1e-9)[0]
+avg_start_day = float(_time_days_all[avg_indices[0]])
+
+if _time_days_all[0] > avg_end_day - args.avg_days:
+    print(f"WARNING: run is only {avg_end_day - _time_days_all[0]:.2f} d long; "
+          f"averaging all {avg_indices.size} snapshots.")
+if avg_indices.size < 2:
+    print("WARNING: only one snapshot in the averaging window - effectively instantaneous.")
+print(f"Time mean over model days {avg_start_day:.2f}-{avg_end_day:.2f} "
+      f"({avg_indices.size} snapshots)")
+
+
+def window_time_mean(variable):
+    """Time-mean of a variable over the averaging window."""
+    return ds[variable].isel(time=avg_indices).mean("time")
 
 
 # ---------------------------------------------------------------------
@@ -199,7 +228,7 @@ def spatial_dimensions(data_array):
 def last_xz_field(variable):
     """Return x, z, and the final field as an array shaped (z, x)."""
 
-    data_array = ds[variable].isel(time=-1).squeeze(drop=True)
+    data_array = window_time_mean(variable).squeeze(drop=True)
     xdim, zdim = spatial_dimensions(data_array)
 
     data_array = data_array.transpose(zdim, xdim)
@@ -316,8 +345,9 @@ def calculate_streamfunction(u_data_array):
     return x, z, psi
 
 
-# Calculate the streamfunction at the final saved model time.
-u_final = ds["u"].isel(time=-1)
+# Streamfunction of the time-mean u over the averaging window
+# (psi is linear in u, so this equals the time mean of psi).
+u_final = window_time_mean("u")
 xpsi, zpsi, psi = calculate_streamfunction(u_final)
 
 # Find the largest streamfunction values of both signs.
@@ -561,36 +591,12 @@ fig.colorbar(
 # ---------------------------------------------------------------------
 # Overturning-cell strength through time
 # ---------------------------------------------------------------------
+axes[3].plot(time_days, clockwise_strength, color="steelblue", linewidth=1.5,
+             label="Clockwise cell: max(-psi)")
+axes[3].plot(time_days, counterclockwise_strength, color="firebrick", linewidth=1.5,
+             label="Counterclockwise cell: max(psi)")
 
-# axes[3].plot(
-#     time_days,
-#     clockwise_strength,
-#     color="firebrick",
-#     linewidth=1.5,
-#     label="Clockwise cell: max(psi)",
-# )
-
-# axes[3].plot(
-#     time_days,
-#     counterclockwise_strength,
-#     color="steelblue",
-#     linewidth=1.5,
-#     label="Counterclockwise cell: -min(psi)",
-# )
-
-axes[3].plot(
-    time_days,
-    counterclockwise_strength,
-    color="black",
-    linewidth=1.2,
-    linestyle="--",
-    label="Strongest cell: max(psi)",
-)
-
-axes[3].set_title(
-    "Positive streamfunction strengths through time"
-)
-
+axes[3].set_title("Overturning-cell strengths through time")
 axes[3].set_xlabel("Model time (days)")
 axes[3].set_ylabel(
     "Cell strength (m²/s per metre width)"
@@ -628,7 +634,9 @@ for axis in axes[:3]:
 
 
 fig.suptitle(
-    f"{args.simname}: anomalies and overturning",
+    f"{args.simname}: anomalies and overturning\n"
+    f"time mean over model days {avg_start_day:.1f}-{avg_end_day:.1f} "
+    f"({avg_indices.size} snapshots)",
     fontsize=15,
 )
 

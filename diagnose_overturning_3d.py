@@ -101,13 +101,10 @@ parser.add_argument(
 )
 
 parser.add_argument(
-    "--time-index",
-    type=int,
-    default=-1,
-    help=(
-        "Time index used for the cross-section. "
-        "Default -1 means the final saved time."
-    ),
+    "--avg-days",
+    type=float,
+    default=10.0,
+    help="Average the T, S and streamfunction cross-sections over the last N model days (default: 10).",
 )
 
 parser.add_argument(
@@ -155,6 +152,27 @@ for variable in required_variables:
             f"Required variable {variable!r} is missing from {ncfile}"
         )
 
+# ================================================================
+# Averaging window: the last --avg-days model days of saved output
+# ================================================================
+
+_time_days_all = ds["time"].to_numpy().astype(float) / 86400.0
+avg_end_day = float(_time_days_all[-1])
+avg_indices = np.where(_time_days_all >= avg_end_day - args.avg_days - 1e-9)[0]
+avg_start_day = float(_time_days_all[avg_indices[0]])
+
+if _time_days_all[0] > avg_end_day - args.avg_days:
+    print(f"WARNING: run is only {avg_end_day - _time_days_all[0]:.2f} d long; "
+          f"averaging all {avg_indices.size} snapshots.")
+if avg_indices.size < 2:
+    print("WARNING: only one snapshot in the averaging window - effectively instantaneous.")
+print(f"Time mean over model days {avg_start_day:.2f}-{avg_end_day:.2f} "
+      f"({avg_indices.size} snapshots)")
+
+
+def window_time_mean(variable):
+    """Time-mean of a variable over the averaging window."""
+    return ds[variable].isel(time=avg_indices).mean("time")
 
 # ================================================================
 # Dimension helpers
@@ -523,9 +541,7 @@ def width_mean(data_array):
 def final_width_mean_field(variable):
     """Return final y-mean field shaped as (z, x)."""
 
-    field = ds[variable].isel(
-        time=args.time_index
-    )
+    field = window_time_mean(variable)
 
     field_mean = width_mean(field)
 
@@ -846,9 +862,8 @@ def calculate_3d_streamfunction(
 
 
 # Calculate the final streamfunction.
-u_final = ds["u"].isel(
-    time=args.time_index
-)
+# Psi is linear in u, so Psi(time-mean u) = time-mean of Psi.
+u_final = window_time_mean("u")
 
 xpsi, zpsi, psi_sv, final_closure = (
     calculate_3d_streamfunction(
@@ -990,17 +1005,7 @@ streamfunction_limit = symmetric_limit(
 # ================================================================
 # Determine displayed model time
 # ================================================================
-
-selected_time_seconds = float(
-    ds["time"].isel(
-        time=args.time_index
-    ).to_numpy()
-)
-
-selected_time_days = (
-    selected_time_seconds
-    / 86400.0
-)
+selected_time_days = avg_end_day
 
 
 # ================================================================
@@ -1238,7 +1243,8 @@ for axis in axes[:3]:
 fig.suptitle(
     (
         f"{args.simname}: 3-D width-integrated overturning\n"
-        f"Cross-section at model day {selected_time_days:.4f}"
+        f"Cross-sections: time mean over model days "
+        f"{avg_start_day:.1f}-{avg_end_day:.1f} ({avg_indices.size} snapshots)"
     ),
     fontsize=15,
 )

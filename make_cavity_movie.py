@@ -33,13 +33,14 @@ def main():
     ap.add_argument("simname")
     ap.add_argument("--dir", default="output", help="directory holding <simname>.nc")
     ap.add_argument("--fps", type=int, default=10)
+    ap.add_argument("--stride", type=int, default=1, help="use every Nth snapshot")
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
 
     fn = os.path.join(a.dir, f"{a.simname}.nc")
     if not os.path.exists(fn):
         sys.exit(f"not found: {fn}")
-    ds = xr.open_dataset(fn, decode_times=False).squeeze(drop=True)  # drop singleton y (3-D midy slice)
+    ds = xr.open_dataset(fn, decode_times=False).isel(time=slice(None, None, a.stride)).squeeze(drop=True)
 
     # geometry (same source of truth as the model) for the ice/sea-floor mask
     csv = "data/pineislandbath.csv" if os.path.exists("data/pineislandbath.csv") else "pineislandbath.csv"
