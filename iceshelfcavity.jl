@@ -169,8 +169,8 @@ function parse_command_line_arguments()
             arg_type = Float64
 
         "--melt_mode"
-            help = "Melt parameterization: constant | shear | convective | combined"
-            default = "combined"
+            help = "Melt parameterization: constant | shear | convective | combined | shear_plume | combined_plume"
+            default = "combined_plume"
             arg_type = String
 
         "--melt_rate"
@@ -191,6 +191,46 @@ function parse_command_line_arguments()
         "--z0"
             help = "Momentum roughness length [m] (lower ⇒ weaker drag ⇒ faster plume; default 0.1)."
             default = 0.1
+            arg_type = Float64
+        
+        "--plume_ambient"
+            help = "shear_plume: ambient T,S felt by the plume — profile (fixed initial profile, solved once) | resolved (model water below the ice, re-solved every --plume_interval steps)"
+            default = "profile"
+            arg_type = String
+
+        "--plume_interval"
+            help = "shear_plume + resolved ambient: re-solve the plume every N iterations"
+            default = 20
+            arg_type = Int
+
+        "--plume_D0"
+            help = "Plume starting thickness at the grounding line [m] (keep ≥ 0.1)"
+            default = 0.1
+            arg_type = Float64
+
+        "--plume_U0"
+            help = "Plume starting speed at the grounding line [m/s]"
+            default = 0.01
+            arg_type = Float64
+        
+        "--plume_Cd"
+            help = "Plume DRAG coefficient in the momentum balance (Eq. 2b) only; separate from --melt_Cd. Heat/salt transfer keeps the observed C_d^½Γᵀ = 0.0011. Lazeroms et al. 2018: 2.5e-3."
+            default = 2.5e-3
+            arg_type = Float64
+
+        "--plume_Q0"
+            help = "Subglacial discharge per unit width at the grounding line [m²/s] (Jenkins 2011). 0 = none (melt-driven plume, seed start)."
+            default = 0.0
+            arg_type = Float64
+
+        "--plume_start"
+            help = "Plume starting state at the grounding line and at restarts: seed (D0, U0, ambient T,S) | similarity (melt-driven similarity solution; Hewitt 2020, Bradley et al. 2022)"
+            default = "seed"
+            arg_type = String
+
+        "--plume_X0"
+            help = "similarity start: distance [m] from the plume origin at which the similarity solution is evaluated (≥ ~50 m)"
+            default = 100.0
             arg_type = Float64
 
     end
@@ -357,7 +397,7 @@ if params.melt_mode == "constant"
 
     @info "Melt mode = CONSTANT" melt_rate_m_per_year=params.melt_rate
 
-elseif params.melt_mode in ("combined", "shear", "convective")
+elseif params.melt_mode in ("combined", "shear", "convective", "shear_plume", "combined_plume")
 
     sfac_cpu = map(1:params.Nx) do i
         xc = (i - 0.5) * Δx_grid; δ = 0.5Δx_grid
@@ -366,9 +406,9 @@ elseif params.melt_mode in ("combined", "shear", "convective")
         params.melt_slope == 1 ? slope_factor(sinθ, params.slope_ref) : 1.0
     end
     
-    if params.melt_mode == "shear"
+    if params.melt_mode in ("shear", "shear_plume")
         sfac_cpu = zeros(params.Nx)      # u★_conv = 0  ⇒  u★ = max(u★_shear, u★min)
-        @info "Melt mode = SHEAR ONLY (convective branch off)"
+        @info "Melt mode = $(uppercase(params.melt_mode)) (convective branch off)"
     end
 
     melt_Cd = params.melt_Cd              # default: normal shear drag
@@ -377,15 +417,32 @@ elseif params.melt_mode in ("combined", "shear", "convective")
         @info "Melt mode = CONVECTIVE ONLY (shear branch off)"
     end
 
+    # --- Buoyant meltwater plume (Lazeroms et al. 2018, Eqs. 2a–2d) ---
+    plume_on   = params.melt_mode in ("shear_plume", "combined_plume") ? 1.0 : 0.0
+    xc_cpu     = [(i - 0.5) * Δx_grid for i in 1:params.Nx]
+    zpath_cpu  = accumulate(max, top_interp.(xc_cpu))   # plume path: ponds in dips, can't descend
+    Uplume_cpu = zeros(params.Nx)
+    Dplume_cpu = zeros(params.Nx)
+    if plume_on == 1
+        Tₐ = T_profile.(zpath_cpu)
+        Sₐ = S_profile.(zpath_cpu)
+                nr = integrate_plume!(Uplume_cpu, Dplume_cpu, zpath_cpu, Δx_grid, Tₐ, Sₐ, params.plume_Cd;
+                            D₀ = params.plume_D0, U₀ = params.plume_U0, Q₀ = params.plume_Q0,
+                            similarity = params.plume_start == "similarity", X₀ = params.plume_X0)
+                @info "Plume solved (ambient = $(params.plume_ambient))" plume_start=params.plume_start plume_Cd=params.plume_Cd plume_Q0=params.plume_Q0 restarts=nr Umax=maximum(Uplume_cpu) Umean=sum(Uplume_cpu)/params.Nx Dmax=maximum(Dplume_cpu) ustar_plume_max=plume_ustar_transfer(maximum(Uplume_cpu))
+    end
+    Uplume_dev = on_architecture(arch, Uplume_cpu)
+
     sfac_dev = on_architecture(arch, collect(Float64, sfac_cpu))
-    melt_params = (; Cd = melt_Cd, z1 = z₁, sfac = sfac_dev, dx = Δx_grid, Nx = params.Nx)
-    @info "Melt closure = max(shear[Cd], convective[Kerr·slope])" melt_Cd=melt_Cd z1=z₁ slope=(params.melt_slope==1) slope_factor_range=(minimum(sfac_cpu), maximum(sfac_cpu))
+    melt_params = (; Cd = melt_Cd, z1 = z₁, sfac = sfac_dev, dx = Δx_grid, Nx = params.Nx,
+                     Uplume = Uplume_dev, plume_on = plume_on)
+    @info "Melt closure = max(shear, plume, convective)" melt_Cd=melt_Cd z1=z₁ plume_on slope_factor_range=(minimum(sfac_cpu), maximum(sfac_cpu))
     T_melt = FluxBoundaryCondition(melt_heat_flux, field_dependencies=(:u, :v, :w, :T, :S), parameters=melt_params)
     S_melt = FluxBoundaryCondition(melt_salt_flux, field_dependencies=(:u, :v, :w, :T, :S), parameters=melt_params)
 
 else
 
-    error("Unknown melt mode: $(params.melt_mode). Use constant, shear, convective or combined.")
+        error("Unknown melt mode: $(params.melt_mode). Use constant, shear, convective, combined, shear_plume or combined_plume.")
 
 end
 
@@ -464,6 +521,37 @@ simulation = Simulation(model; Δt, stop_time,
 
 wizard = TimeStepWizard(cfl=0.5, max_change=1.1, max_Δt=params.max_dt)
 simulation.callbacks[:wizard] = Callback(wizard, IterationInterval(5))
+
+
+
+# Buoyant plume with RESOLVED ambient: re-solve U_plume(x) from the model's own water
+# every --plume_interval iterations (between timesteps). With --plume_ambient=profile the
+# plume was solved once at setup and nothing here runs.
+if plume_on == 1 && params.plume_ambient == "resolved"
+    Δz_grid = (params.zᵗ - params.zᵇ) / params.Nz
+    zc = [params.zᵇ + (k - 0.5) * Δz_grid for k in 1:params.Nz]
+        # Ambient cell: one below the ice-adjacent ocean cell if that is still ocean,
+    # otherwise the ice-adjacent cell itself; 0 = no ocean in this column (use the profile).
+    kamb = map(1:params.Nx) do i
+        k1 = findlast(k -> cavity_mask(xc_cpu[i], zc[k]) == 0, 1:params.Nz)
+        k1 === nothing && return 0
+        (k1 > 1 && cavity_mask(xc_cpu[i], zc[k1 - 1]) == 0) ? k1 - 1 : k1
+    end
+    function update_plume!(sim)
+        Tc = Array(interior(sim.model.tracers.T, :, 1, :))
+        Sc = Array(interior(sim.model.tracers.S, :, 1, :))
+        Tₐ = [kamb[i] > 0 ? Tc[i, kamb[i]] : T_profile(zpath_cpu[i]) for i in 1:params.Nx]
+        Sₐ = [kamb[i] > 0 ? Sc[i, kamb[i]] : S_profile(zpath_cpu[i]) for i in 1:params.Nx]
+        integrate_plume!(Uplume_cpu, Dplume_cpu, zpath_cpu, Δx_grid, Tₐ, Sₐ, params.plume_Cd;
+                         D₀ = params.plume_D0, U₀ = params.plume_U0, Q₀ = params.plume_Q0,
+                         similarity = params.plume_start == "similarity", X₀ = params.plume_X0)
+        copyto!(Uplume_dev, Uplume_cpu)                # the boundary condition reads this array
+    end
+    update_plume!(simulation)                           # solve once before the first step
+    simulation.callbacks[:plume] = Callback(update_plume!, IterationInterval(params.plume_interval))
+    @info "Plume re-solved from resolved ambient every $(params.plume_interval) iterations"
+end
+
 
 #+++ Progress messenger
 using Oceanostics.ProgressMessengers
