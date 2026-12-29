@@ -65,38 +65,38 @@ const SLOPE_FMAX = 3.0
 
 #+++ Core solver
 """
-    solve_melt(speed, T, S, z, Cd, z1)
+    solve_melt(speed, T, S, z, Cd, z1, sfac, u★_plume = 0, T_pl = T, S_pl = S)
 
-Three-equation melt at one ice-base point, using u★ = max(shear, convective, plume). Inputs:
-  • `speed` = |U| = √(u²+v²+w²) at the first ocean cell (height `z1` above the ice);
-  • `Cd`    = shear drag coefficient at the reference height z_ref (default 0.0022);
-  • the convective branch is velocity-independent (Kerr) so melt stays realistic at low shear.
-Returns `(ṁ, T_b, S_b, γᵀ, γˢ)` with ṁ>0 for melting.
+Three-equation melt at one ice-base point with u★ = max(shear, convective, plume). Shear and
+convective use the model cell's T, S; when the PLUME branch wins, the melt uses the plume's own
+T_pl, S_pl (from integrate_plume!). Returns (ṁ, T_b, S_b, γᵀ, γˢ, Tm, Sm), where Tm, Sm are the
+T, S actually used.
 """
-@inline function solve_melt(speed, T, S, z, Cd, z1, sfac, u★_plume = zero(speed))
-    # resolution-independent shear friction velocity (log law); z₀ chosen so u★=√(Cd)·U at z_ref
+@inline function solve_melt(speed, T, S, z, Cd, z1, sfac, u★_plume = zero(speed), T_pl = T, S_pl = S)
     z₀ = z_ref * exp(-κᵛᵏ / sqrt(Cd))
     u★_shear = Cd > 0 ? κᵛᵏ * speed / log(max(z1, 1.001z₀) / z₀) : zero(speed)
 
-    # convective (buoyancy-driven) equivalent friction velocity: γᵀ_conv = ρⁱLᶠc_B|ΔT|^{1/3}/(ρʷcᵖʷ),
-    # times the basal-slope factor `sfac` (=1 on the reference slope; larger on steep faces).
-    ΔT = T - (λ₁ * S + λ₂ + λ₃ * z)                         # thermal driving
+    ΔT = T - (λ₁ * S + λ₂ + λ₃ * z)                         # thermal driving of the model cell
     u★_conv = sfac * (ρⁱ * Lᶠ * c_B / (ρʷ * cᵖʷ * Γᵀ)) * cbrt(abs(ΔT))
 
-    u★ = max(u★_shear, u★_plume, u★_conv, u★min)
+    u★_res     = max(u★_shear, u★_conv, u★min)              # branches that see the model cell
+    plume_wins = u★_plume > u★_res
+    u★ = ifelse(plume_wins, u★_plume, u★_res)
+    Tm = ifelse(plume_wins, T_pl, T)                         # plume melts with its own water
+    Sm = ifelse(plume_wins, S_pl, S)
+
     γᵀ = Γᵀ * u★
     γˢ = Γˢ * u★
-
     c₀ = λ₂ + λ₃ * z
     r  = cᵖʷ * γᵀ / Lᶠ
     A  = r * λ₁
-    B  = -(γˢ + r * (T - c₀))
-    C  = γˢ * S
+    B  = -(γˢ + r * (Tm - c₀))
+    C  = γˢ * Sm
     Δ   = sqrt(max(B^2 - 4A * C, zero(B)))
-    S_b = clamp((-B - Δ) / (2A), zero(S), S)
+    S_b = clamp((-B - Δ) / (2A), zero(Sm), Sm)
     T_b = λ₁ * S_b + c₀
-    ṁ   = ρʷ * cᵖʷ * γᵀ * (T - T_b) / (ρⁱ * Lᶠ)             # sgn from (T-T_b): melt>0, refreeze<0
-    return ṁ, T_b, S_b, γᵀ, γˢ
+    ṁ   = ρʷ * cᵖʷ * γᵀ * (Tm - T_b) / (ρⁱ * Lᶠ)
+    return ṁ, T_b, S_b, γᵀ, γˢ, Tm, Sm
 end
 #---
 
@@ -105,8 +105,8 @@ end
 #    Solved along the flow line on the CPU; gives U_plume(x) → u★_plume = √Cd·U_plume.
 const E₀_plume = 3.6e-2      # entrainment coefficient (Lazeroms et al. 2018, Table 1)
 const g_plume  = 9.80665     # must match the model's gravitational acceleration
-const αᵀ_plume = 3.87e-5     # Lazeroms et al. (2018) Table 3, polar value (model EOS uses 1.67e-4)
-const βˢ_plume = 7.86e-4     # Lazeroms et al. (2018) Table 3
+const αᵀ_plume = 7.0e-5      # shared with the model EOS (≈ TEOS-10 for our T, S, depth range)
+const βˢ_plume = 7.8e-4      # shared with the model EOS
 # Heat/salt transfer is constrained by observations only as the product C_d^½·Γᵀ = 0.0011
 # (Jenkins et al. 2010; Lazeroms et al. 2018 Table 1). The plume's transfer u★ keeps this
 # product fixed; its momentum DRAG (Eq. 2b) uses a separate coefficient, --plume_Cd.
@@ -196,8 +196,13 @@ column). `zpath` = plume path depth per column, `Tₐ, Sₐ` = ambient per colum
 speed `U` and thickness `D`; returns the number of restarts (plume stalled ⇒ restarted locally).
 """
 function integrate_plume!(U, D, zpath, dx, Tₐ, Sₐ, Cd_drag; nsub = 20, hmax = 5.0, D₀ = 0.1, U₀ = 0.01, Umin = 1e-3,
-                          Q₀ = 0.0, similarity = false, X₀ = 100.0)
+                          Q₀ = 0.0, similarity = false, X₀ = 100.0, Tout = nothing, Sout = nothing)
     Nx = length(zpath)
+    function store!(i, y)                     # save U, D (and plume T, S if arrays were given)
+    U[i] = y[2] / y[1];  D[i] = y[1]^2 / y[2]
+    Tout === nothing || (Tout[i] = y[3] / y[1])
+    Sout === nothing || (Sout[i] = y[4] / y[1])
+    end
     seed(i) = (D₀ * U₀, D₀ * U₀^2, D₀ * U₀ * Tₐ[i], D₀ * U₀ * Sₐ[i])
     # Start (and restart) state at column i: similarity solution with the local slope and
     # ambient if requested and valid, otherwise the seed.
@@ -209,7 +214,7 @@ function integrate_plume!(U, D, zpath, dx, Tₐ, Sₐ, Cd_drag; nsub = 20, hmax 
         return (ys === nothing || ys[2] / ys[1] < Umin) ? seed(i) : ys
     end
     y = Q₀ > 0 ? discharge_start(Q₀, zpath, dx, Tₐ[1], Sₐ[1], Cd_drag) : start(1)
-    U[1], D[1] = y[2] / y[1], y[1]^2 / y[2]
+    store!(1, y)
     nrestart = 0
     for i in 1:Nx-1
         dz   = zpath[i+1] - zpath[i]
@@ -234,8 +239,7 @@ function integrate_plume!(U, D, zpath, dx, Tₐ, Sₐ, Cd_drag; nsub = 20, hmax 
             y = start(i + 1)
             nrestart += 1
         end
-        U[i+1] = y[2] / y[1]
-        D[i+1] = y[1]^2 / y[2]
+        store!(i + 1, y)
     end
     return nrestart
 end
@@ -244,6 +248,9 @@ end
 @inline _plume_ustar(x, p) = @inbounds p.plume_on *
                              plume_ustar_transfer(p.Uplume[clamp(unsafe_trunc(Int, x / p.dx) + 1, 1, p.Nx)])
 #---
+@inline _plume_idx(x, p) = clamp(unsafe_trunc(Int, x / p.dx) + 1, 1, p.Nx)
+@inline _plume_T(x, p)   = @inbounds p.Tplume[_plume_idx(x, p)]
+@inline _plume_S(x, p)   = @inbounds p.Splume[_plume_idx(x, p)]
 
 #+++ Tracer flux boundary conditions at the ice underside (2-D: x,z ; 3-D: x,y,z)
 # `p` carries (Cd, z1, sfac, dx, Nx): sfac is the per-x basal-slope factor array (built by the
@@ -251,14 +258,17 @@ end
 # toward freezing and freshens it. If a short test warms/salinifies, flip the sign of the returns.
 @inline _slopefac(x, p) = @inbounds p.sfac[clamp(unsafe_trunc(Int, x / p.dx) + 1, 1, p.Nx)]
 
+
 @inline function melt_heat_flux(x, z, t, u, v, w, T, S, p)
-    _, T_b, _, γᵀ, _ = solve_melt(sqrt(u^2 + v^2 + w^2), T, S, z, p.Cd, p.z1, _slopefac(x, p), _plume_ustar(x, p))
-    return γᵀ * (T_b - T)        # < 0 when T > T_b  ⇒ ocean loses heat to melting
+    _, T_b, _, γᵀ, _, Tm, _ = solve_melt(sqrt(u^2 + v^2 + w^2), T, S, z, p.Cd, p.z1, _slopefac(x, p),
+                                         _plume_ustar(x, p), _plume_T(x, p), _plume_S(x, p))
+    return γᵀ * (T_b - Tm)       # heat used by melting (plume water when the plume branch wins)
 end
 
 @inline function melt_salt_flux(x, z, t, u, v, w, T, S, p)
-    _, _, S_b, _, γˢ = solve_melt(sqrt(u^2 + v^2 + w^2), T, S, z, p.Cd, p.z1, _slopefac(x, p), _plume_ustar(x, p))
-    return γˢ * (S_b - S)        # < 0 when S > S_b  ⇒ freshening near the ice
+    _, _, S_b, _, γˢ, _, Sm = solve_melt(sqrt(u^2 + v^2 + w^2), T, S, z, p.Cd, p.z1, _slopefac(x, p),
+                                         _plume_ustar(x, p), _plume_T(x, p), _plume_S(x, p))
+    return γˢ * (S_b - Sm)       # freshening by meltwater
 end
 
 # 3-D variants (x, y, z, t, …) for the y-extruded periodic run (iceshelfcavity3d.jl). The slope

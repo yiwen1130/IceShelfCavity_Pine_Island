@@ -339,7 +339,7 @@ params = (; params..., c_dz = (κᵛᵏ / log(z₁/params.z₀))^2) # quadratic 
 #+++ Ambient water-mass structure (idealized two-layer warm cavity; scripts/stratification.jl)
 #    Cold, fresh Winter Water over warm, salty modified CDW. `T_profile(z)`, `S_profile(z)`
 #    are GPU-safe analytic tanh fits (no interpolation object inside kernels).
-eos = LinearEquationOfState()   # salinity dominates the density structure here
+eos = LinearEquationOfState(thermal_expansion = αᵀ_plume, haline_contraction = βˢ_plume)   # same α, β as the plume
 buoyancy_formulation = SeawaterBuoyancy(equation_of_state=eos)
 
 let
@@ -423,19 +423,24 @@ elseif params.melt_mode in ("combined", "shear", "convective", "shear_plume", "c
     zpath_cpu  = accumulate(max, top_interp.(xc_cpu))   # plume path: ponds in dips, can't descend
     Uplume_cpu = zeros(params.Nx)
     Dplume_cpu = zeros(params.Nx)
+    Tplume_cpu = zeros(params.Nx)
+    Splume_cpu = zeros(params.Nx)
     if plume_on == 1
         Tₐ = T_profile.(zpath_cpu)
         Sₐ = S_profile.(zpath_cpu)
                 nr = integrate_plume!(Uplume_cpu, Dplume_cpu, zpath_cpu, Δx_grid, Tₐ, Sₐ, params.plume_Cd;
                             D₀ = params.plume_D0, U₀ = params.plume_U0, Q₀ = params.plume_Q0,
-                            similarity = params.plume_start == "similarity", X₀ = params.plume_X0)
-                @info "Plume solved (ambient = $(params.plume_ambient))" plume_start=params.plume_start plume_Cd=params.plume_Cd plume_Q0=params.plume_Q0 restarts=nr Umax=maximum(Uplume_cpu) Umean=sum(Uplume_cpu)/params.Nx Dmax=maximum(Dplume_cpu) ustar_plume_max=plume_ustar_transfer(maximum(Uplume_cpu))
+                            similarity = params.plume_start == "similarity", X₀ = params.plume_X0,
+                            Tout = Tplume_cpu, Sout = Splume_cpu)
+                @info "Plume solved (ambient = $(params.plume_ambient))" plume_start=params.plume_start plume_Cd=params.plume_Cd plume_Q0=params.plume_Q0 restarts=nr Umax=maximum(Uplume_cpu) Umean=sum(Uplume_cpu)/params.Nx Dmax=maximum(Dplume_cpu) ustar_plume_max=plume_ustar_transfer(maximum(Uplume_cpu)) Tplume_range=extrema(Tplume_cpu) Splume_range=extrema(Splume_cpu)
     end
     Uplume_dev = on_architecture(arch, Uplume_cpu)
+    Tplume_dev = on_architecture(arch, Tplume_cpu)
+    Splume_dev = on_architecture(arch, Splume_cpu)
 
     sfac_dev = on_architecture(arch, collect(Float64, sfac_cpu))
     melt_params = (; Cd = melt_Cd, z1 = z₁, sfac = sfac_dev, dx = Δx_grid, Nx = params.Nx,
-                     Uplume = Uplume_dev, plume_on = plume_on)
+                     Uplume = Uplume_dev, Tplume = Tplume_dev, Splume = Splume_dev, plume_on = plume_on)
     @info "Melt closure = max(shear, plume, convective)" melt_Cd=melt_Cd z1=z₁ plume_on slope_factor_range=(minimum(sfac_cpu), maximum(sfac_cpu))
     T_melt = FluxBoundaryCondition(melt_heat_flux, field_dependencies=(:u, :v, :w, :T, :S), parameters=melt_params)
     S_melt = FluxBoundaryCondition(melt_salt_flux, field_dependencies=(:u, :v, :w, :T, :S), parameters=melt_params)
@@ -544,8 +549,10 @@ if plume_on == 1 && params.plume_ambient == "resolved"
         Sₐ = [kamb[i] > 0 ? Sc[i, kamb[i]] : S_profile(zpath_cpu[i]) for i in 1:params.Nx]
         integrate_plume!(Uplume_cpu, Dplume_cpu, zpath_cpu, Δx_grid, Tₐ, Sₐ, params.plume_Cd;
                          D₀ = params.plume_D0, U₀ = params.plume_U0, Q₀ = params.plume_Q0,
-                         similarity = params.plume_start == "similarity", X₀ = params.plume_X0)
+                         similarity = params.plume_start == "similarity", X₀ = params.plume_X0,
+                         Tout = Tplume_cpu, Sout = Splume_cpu)
         copyto!(Uplume_dev, Uplume_cpu)                # the boundary condition reads this array
+        copyto!(Tplume_dev, Tplume_cpu); copyto!(Splume_dev, Splume_cpu)
     end
     update_plume!(simulation)                           # solve once before the first step
     simulation.callbacks[:plume] = Callback(update_plume!, IterationInterval(params.plume_interval))
